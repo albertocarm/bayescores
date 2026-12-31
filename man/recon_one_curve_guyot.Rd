@@ -23,8 +23,8 @@ and 'St' (survival probability) columns.}
 'time_tick' and 'nrisk' columns.}
 
 \item{totev}{(`integer` or `NULL`)\cr Optional total number of events. If
-provided, the algorithm will adjust the event count in the last interval to
-match this total.}
+provided, the number censored after the last number-at-risk time is changed until
+the total is met (steps 7 and 8 of the article). A warning says if it cannot be met.}
 
 \item{eps}{(`numeric`)\cr A small epsilon value for numerical comparisons.}
 
@@ -43,7 +43,9 @@ reconstructed number at risk matches the published numbers.}
 \value{
 A list containing: `ipd` (the reconstructed IPD `data.frame`), `drops`
 (details of survival probability drops), `check` (the verification `data.frame`),
-and `compat` (a logical indicating if the check was successful).
+and `compat` (a logical indicating if the check was successful). `compat` is `FALSE`
+if the curve falls faster than the published numbers at risk allow. The curve is
+then kept, and fewer patients than published are at risk at the next time.
 }
 \description{
 This function takes digitized Kaplan-Meier (KM) curve data and a table of the

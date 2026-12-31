@@ -23,6 +23,75 @@
   }
 }
 
+#' One Interval of Guyot's Algorithm
+#'
+#' @description
+#' Steps 2 and 3 of Guyot et al. (2012) for one interval. The censored patients are
+#' spread evenly over the interval. The number of events at each point of the curve is
+#' then calculated against the reconstructed Kaplan-Meier estimate at the last event
+#' (equation 6 of the article), not against the previous digitized point, so that
+#' rounding errors do not add up.
+#'
+#' @param n_cens (`integer`)\cr Number of censored patients in the interval.
+#' @param n_lo (`integer`)\cr Number at risk at the start of the interval.
+#' @param t_lo,t_hi (`numeric`)\cr Start and end of the interval.
+#' @param times,surv (`numeric`)\cr Points of the digitized curve in the interval.
+#' @param km (`numeric`)\cr Reconstructed survival at the last event before `t_lo`.
+#' @param eps (`numeric`)\cr A small epsilon value for numerical comparisons.
+#'
+#' @return A list containing: `cens` (censored patients before each point, and after the
+#'   last one), `d` (events at each point), `n_end` (patients left at the end of the
+#'   interval) and `km` (reconstructed survival at the last event).
+#' @keywords internal
+.guyot_interval <- function(n_cens, n_lo, t_lo, t_hi, times, surv, km, eps = 1e-6) {
+  m <- length(times)
+  at <- t_lo + seq_len(n_cens) * (t_hi - t_lo) / (n_cens + 1)
+  cens <- tabulate(findInterval(at, c(t_lo, times)), nbins = m + 1L)
+  d <- integer(m)
+  n <- as.integer(n_lo)
+  for (j in seq_len(m)) {
+    cens[j] <- min(cens[j], n)
+    n <- n - cens[j]
+    if (n > 0L && km > eps) {
+      d[j] <- max(0L, min(as.integer(round(n * (1 - surv[j] / km))), n))
+      km <- km * (1 - d[j] / n)
+      n <- n - d[j]
+    }
+  }
+  cens[m + 1L] <- min(cens[m + 1L], n)
+  list(cens = cens, d = d, n_end = n - cens[m + 1L], km = km)
+}
+
+#' Find the Number Censored in an Interval
+#'
+#' @description
+#' Step 4 of Guyot et al. (2012), and step 8 for the last interval. The first guess is
+#' changed by the difference `gap` until the difference is 0. If no number fits exactly,
+#' the next smaller one is used.
+#'
+#' @param n_cens (`integer`)\cr First guess of the number censored.
+#' @param n_max (`integer`)\cr Largest possible number censored.
+#' @param run (`function`)\cr Runs the interval for a given number censored.
+#' @param gap (`function`)\cr Difference that has to become 0. A larger number censored
+#'   makes it smaller.
+#'
+#' @return The result of `run` for the number censored that was found.
+#' @keywords internal
+.fit_censored <- function(n_cens, n_max, run, gap) {
+  tried <- integer(0)
+  fit <- run(n_cens)
+  while (gap(fit) != 0L && !(n_cens %in% tried)) {
+    tried <- c(tried, n_cens)
+    n_cens <- max(0L, min(n_cens + gap(fit), n_max))
+    fit <- run(n_cens)
+  }
+  while (gap(fit) < 0L && n_cens > 0L) {
+    n_cens <- n_cens - 1L
+    fit <- run(n_cens)
+  }
+  fit
+}
+
 #' Reconstruct IPD for a Single Curve Using Guyot's Algorithm
 #'
 #' @description
@@ -36,8 +105,8 @@
 #' @param nr_curve (`data.frame`)\cr The number of patients at risk. Must contain
 #'   'time_tick' and 'nrisk' columns.
 #' @param totev (`integer` or `NULL`)\cr Optional total number of events. If
-#'   provided, the algorithm will adjust the event count in the last interval to
-#'   match this total.
+#'   provided, the number censored after the last number-at-risk time is changed until
+#'   the total is met (steps 7 and 8 of the article). A warning says if it cannot be met.
 #' @param eps (`numeric`)\cr A small epsilon value for numerical comparisons.
 #' @param ensure_monotone (`logical`)\cr If `TRUE`, forces the survival curve to be
 #'   monotonically decreasing.
@@ -51,7 +120,9 @@
 #' @return
 #' A list containing: `ipd` (the reconstructed IPD `data.frame`), `drops`
 #' (details of survival probability drops), `check` (the verification `data.frame`),
-#' and `compat` (a logical indicating if the check was successful).
+#' and `compat` (a logical indicating if the check was successful). `compat` is `FALSE`
+#' if the curve falls faster than the published numbers at risk allow. The curve is
+#' then kept, and fewer patients than published are at risk at the next time.
 #'
 #' @references
 #' Guyot, P., Ades, A. E., Ouwens, M. J., & Welton, N. J. (2012).
@@ -91,15 +162,10 @@ recon_one_curve_guyot <- function(d_curve,
   Ntick <- as.integer(round(nr_curve$nrisk))
   stopifnot(length(Ttick) >= 2L)
   N0_pub <- Ntick[1L]
-  n_last <- Ntick[length(Ntick)]
   nint <- length(Ttick) - 1L
 
-  # --- Step functions ---
-  step_S_right <- function(tt, tvec, Svec) {
-    idx <- max(which(tvec <= tt))
-    if (is.infinite(idx)) 1.0 else Svec[idx]
-  }
-  step_S_left <- function(tt, tvec, Svec) {
+  # --- Survival just before time tt ---
+  S_before <- function(tt) {
     idxs <- which(tvec < tt)
     if (!length(idxs)) 1.0 else Svec[max(idxs)]
   }
@@ -111,160 +177,97 @@ recon_one_curve_guyot <- function(d_curve,
   tvec <- d_curve$time
   Svec <- d_curve$St
 
+  # points of the curve in [t_lo, t_hi), with one at t_lo itself, as the article requires.
+  # Patients with an event exactly at t_lo are still counted in the number at risk at t_lo,
+  # so a step at t_lo belongs to this interval
+  points_in <- function(t_lo, t_hi) {
+    inside <- tvec > t_lo + eps & tvec < t_hi - eps
+    rbind(data.frame(time = t_lo, St = S_before(t_lo + eps)), d_curve[inside, c("time", "St")])
+  }
+
+  # adds one finished interval to the containers
+  add_interval <- function(fit, d_int, n_lo, t_lo, t_hi) {
+    if (any(fit$d > 0L)) {
+      ipd_events[[length(ipd_events) + 1L]] <<- data.frame(time = rep(d_int$time, fit$d), status = 1L)
+    }
+    seg_starts <- c(t_lo, d_int$time)
+    seg_ends <- c(d_int$time, t_hi)
+    for (seg in which(fit$cens > 0L)) {
+      ct <- .place_censors(seg_starts[seg], seg_ends[seg], fit$cens[seg], eps = eps, mode = censor_placement)
+      ipd_cens[[length(ipd_cens) + 1L]] <<- data.frame(time = ct, status = 0L)
+    }
+    out_drops[[length(out_drops) + 1L]] <<- data.frame(
+      time = d_int$time, S_prev = c(S_before(t_lo - eps), head(d_int$St, -1)), S_curr = d_int$St,
+      n_i = n_lo, d_i = as.integer(fit$d), c_i = as.integer(sum(fit$cens))
+    )
+  }
+
+  n_lo <- N0_pub # patients at risk at the start of the interval
+  km <- 1 # reconstructed survival at the last event
+  n_events <- 0L
+  n_censored <- 0L
+
   # --- Guyot loop over intervals [t_i, t_{i+1}) ---
   for (i in seq_len(nint)) {
     t_lo <- Ttick[i]
     t_hi <- Ttick[i + 1]
-    n_lo <- Ntick[i]
     n_hi <- Ntick[i + 1]
     if (t_hi <= t_lo + eps) next
+    d_int <- points_in(t_lo, t_hi)
 
-    # S(t_i+), S(t_{i+1}-)
-    S_lo <- step_S_right(t_lo, tvec, Svec)
-    S_hi <- step_S_left(t_hi, tvec, Svec)
+    # step 1: first guess of the number censored
+    S_lo <- S_before(t_lo - eps)
+    S_hi <- S_before(t_hi - eps)
     S_ratio <- if (S_lo <= eps) 0 else pmin(base::pmax(S_hi / S_lo, 0), 1)
+    c_max <- max(0L, n_lo - n_hi)
+    c_i <- max(0L, min(as.integer(round(n_lo * S_ratio - n_hi)), c_max))
 
-    # (1) censored observations in the interval from Guyot's formula
-    c_i_real <- n_lo * S_ratio - n_hi
-    c_i <- as.integer(round(c_i_real))
-    c_i <- max(0L, min(c_i, max(0L, n_lo - n_hi))) # feasibility
-
-    # (2) target events for the interval
-    E_target <- n_lo - n_hi - c_i
-    if (E_target < 0L) {
-      c_i <- n_lo - n_hi
-      E_target <- 0L
-    } # safety bound
-
-    # (3) internal drops within the interval
-    dmask <- (d_curve$time > t_lo + eps) & (d_curve$time < t_hi - eps)
-    d_int <- d_curve[dmask, , drop = FALSE]
-    m <- nrow(d_int)
-
-    if (m == 0L) {
-      # no jumps: all c_i are distributed as censored
-      if (c_i > 0L) {
-        ct <- .place_censors(t_lo, t_hi, c_i, eps = eps, mode = censor_placement)
-        ipd_cens[[length(ipd_cens) + 1L]] <- data.frame(time = ct, status = 0L)
-      }
-      out_drops[[length(out_drops) + 1L]] <- data.frame(
-        time = NA_real_, S_prev = NA_real_, S_curr = NA_real_,
-        n_i = n_lo, d_i = NA_integer_, c_i = as.integer(c_i)
-      )
-      next
-    }
-
-    # (4) sequential assignment of KM events with censored observations before each drop
-    S_prev <- c(step_S_right(t_lo, tvec, Svec), head(d_int$St, -1))
-    S_curr <- d_int$St
-    timesJ <- d_int$time
-
-    # distribute c_i into (m+1) sub-intervals
-    seg_starts <- c(t_lo, timesJ)
-    seg_ends <- c(timesJ, t_hi)
-    lens <- base::pmax(seg_ends - seg_starts, 0)
-    if (sum(lens) <= eps) {
-      cens_sched <- integer(m + 1)
-      cens_sched[1] <- c_i
-    } else {
-      frac <- lens / sum(lens)
-      cand <- c_i * frac
-      base <- floor(cand)
-      rem <- c_i - sum(base)
-      cens_sched <- base
-      if (rem > 0L) {
-        resid <- cand - base
-        add_idx <- order(resid, decreasing = TRUE)[seq_len(rem)]
-        cens_sched[add_idx] <- cens_sched[add_idx] + 1L
-      }
-      cens_sched <- as.integer(cens_sched)
-    }
-
-    n_now <- n_lo
-    d_star <- numeric(m)
-    d_ints <- integer(m)
-    for (j in seq_len(m)) {
-      n_now <- max(0L, n_now - cens_sched[j]) # censored before drop j
-      ratio <- if (S_prev[j] <= eps) 0 else pmin(base::pmax(S_curr[j] / S_prev[j], 0), 1)
-      d_star[j] <- n_now * (1 - ratio) # point-wise KM inversion
-      d_ints[j] <- max(0L, min(as.integer(round(d_star[j])), n_now))
-      n_now <- n_now - d_ints[j]
-    }
-    n_now <- max(0L, n_now - cens_sched[m + 1]) # censored after the last drop
-
-    # minimal adjustment of events to match n_hi exactly (without touching c_i)
-    D_sum <- sum(d_ints)
-    need <- (n_now - n_hi) # >0 subjects left over => increase events; <0 subjects missing => decrease events
-    if (need != 0L && m > 0L) {
-      frac <- d_star - round(d_star)
-      if (need > 0L) {
-        # increase events (we prefer those with a larger fraction)
-        ord <- order(frac, decreasing = TRUE)
-        k <- 1L
-        while (need > 0L && k <= m) {
-          idx <- ord[k]
-          if (d_ints[idx] + 1L <= (n_lo - sum(cens_sched[1:idx]) - sum(d_ints[seq_len(idx - 1)]))) {
-            d_ints[idx] <- d_ints[idx] + 1L
-            need <- need - 1L
-          }
-          k <- k + 1L
-        }
-      } else {
-        # decrease events (we prefer those with a smaller fraction)
-        ord <- order(frac, decreasing = FALSE)
-        k <- 1L
-        while (need < 0L && k <= m) {
-          idx <- ord[k]
-          if (d_ints[idx] > 0L) {
-            d_ints[idx] <- d_ints[idx] - 1L
-            need <- need + 1L
-          }
-          k <- k + 1L
-        }
-      }
-    }
-
-    # build IPD for this interval
-    if (any(d_ints > 0L)) {
-      ipd_events[[length(ipd_events) + 1L]] <- data.frame(time = rep(timesJ, d_ints), status = 1L)
-    }
-    for (seg in seq_len(m + 1)) {
-      ci <- cens_sched[seg]
-      if (ci <= 0L) next
-      a <- seg_starts[seg]
-      b <- seg_ends[seg]
-      ct <- .place_censors(a, b, ci, eps = eps, mode = censor_placement)
-      ipd_cens[[length(ipd_cens) + 1L]] <- data.frame(time = ct, status = 0L)
-    }
-
-    out_drops[[length(out_drops) + 1L]] <- data.frame(
-      time = timesJ, S_prev = S_prev, S_curr = S_curr,
-      n_i = n_lo, d_i = as.integer(d_ints), c_i = as.integer(c_i)
+    # steps 2 to 4: the number censored is changed until the patients left at t_{i+1}
+    # equal the published number at risk
+    fit <- .fit_censored(
+      c_i, c_max,
+      run = function(k) .guyot_interval(k, n_lo, t_lo, t_hi, d_int$time, d_int$St, km, eps),
+      gap = function(f) f$n_end - n_hi
     )
+    # if rounding leaves a patient over, this patient is censored after the last step
+    left_over <- max(0L, fit$n_end - n_hi)
+    fit$cens[length(fit$cens)] <- fit$cens[length(fit$cens)] + left_over
+    add_interval(fit, d_int, n_lo, t_lo, t_hi)
+
+    # n_lo falls below the published number only if the curve contradicts it: as in the
+    # code of the article, the curve is then kept
+    n_lo <- fit$n_end - left_over
+    km <- fit$km
+    n_events <- n_events + sum(fit$d)
+    n_censored <- n_censored + sum(fit$cens)
   } # end intervals loop
 
-  # (optional) force total number of events in the last interval (without touching censored)
-  if (!is.null(totev) && length(out_drops) > 0L) {
-    dtab <- do.call(rbind, out_drops)
-    gap <- as.integer(totev) - sum(dtab$d_i, na.rm = TRUE)
-    if (gap != 0L) {
-      last_idx <- length(out_drops)
-      d_last <- out_drops[[last_idx]]
-      if (nrow(d_last) > 0L) {
-        m <- nrow(d_last)
-        ord <- if (gap > 0) rev(seq_len(m)) else seq_len(m)
-        for (prop in rep(sign(gap), abs(gap))) {
-          for (j in ord) {
-            cand <- d_last$d_i[j] + prop
-            if (cand >= 0L) {
-              d_last$d_i[j] <- cand
-              break
-            }
-          }
-        }
-        out_drops[[last_idx]] <- d_last
-      }
+  # --- after the last number at risk (steps 6 to 8) ---
+  if (length(totev) != 1L || is.na(totev)) totev <- NULL
+  if (n_lo > 0L) {
+    t_lo <- Ttick[length(Ttick)]
+    t_end <- max(tvec, t_lo)
+    d_int <- points_in(t_lo, Inf)
+    # step 6: the average rate of censoring so far
+    c_i <- min(as.integer(round(n_censored * (t_end - t_lo) / (t_lo - Ttick[1L]))), n_lo)
+    run <- function(k) .guyot_interval(k, n_lo, t_lo, t_end, d_int$time, d_int$St, km, eps)
+    if (is.null(totev)) {
+      fit <- run(c_i)
+    } else if (n_events < totev) {
+      # step 8: the number censored is changed until the total number of events is met
+      fit <- .fit_censored(c_i, n_lo, run, gap = function(f) n_events + sum(f$d) - as.integer(totev))
+    } else {
+      # step 7: all events have already occurred
+      fit <- run(0L)
+      fit$d[] <- 0L
+      fit$n_end <- n_lo
     }
+    add_interval(fit, d_int, n_lo, t_lo, t_end)
+    n_events <- n_events + sum(fit$d)
+    n_lo <- fit$n_end
+  }
+  if (!is.null(totev) && n_events != totev) {
+    warning("totev is ", totev, ", but the curve and the numbers at risk give ", n_events, " events")
   }
 
   # --- combine intervals ---
@@ -274,9 +277,9 @@ recon_one_curve_guyot <- function(d_curve,
   )
   if (is.null(ipd_int)) ipd_int <- data.frame(time = numeric(0), status = integer(0))
 
-  # --- administrative censoring: add EXACTLY n_last at t_admin > last tick ---
+  # --- administrative censoring: the patients left at the end of the curve ---
   t_admin <- max(max(d_curve$time, na.rm = TRUE), Ttick[length(Ttick)]) + jitter_admin
-  ipd_out <- if (n_last > 0L) rbind(ipd_int, data.frame(time = rep(t_admin, n_last), status = 0L)) else ipd_int
+  ipd_out <- if (n_lo > 0L) rbind(ipd_int, data.frame(time = rep(t_admin, n_lo), status = 0L)) else ipd_int
 
   # --- SORT and TRIM TAIL (censored only) to match N0 ---
   if (nrow(ipd_out)) ipd_out <- ipd_out[order(ipd_out$time, -ipd_out$status), , drop = FALSE]
