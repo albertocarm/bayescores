@@ -13,7 +13,7 @@ algorithm described by Guyot et al. (2012)."><meta property="og:image" content="
 
     <a class="navbar-brand me-2" href="../index.html">bayescores</a>
 
-    <small class="nav-text text-muted me-auto" data-bs-toggle="tooltip" data-bs-placement="bottom" title="">1.2.1</small>
+    <small class="nav-text text-muted me-auto" data-bs-toggle="tooltip" data-bs-placement="bottom" title="">1.2.2</small>
 
 
     <button class="navbar-toggler" type="button" data-bs-toggle="collapse" data-bs-target="#navbar" aria-controls="navbar" aria-expanded="false" aria-label="Toggle navigation">
@@ -33,7 +33,7 @@ algorithm described by Guyot et al. (2012)."><meta property="og:image" content="
 <div class="row">
   <main id="main" class="col-md-9"><div class="page-header">
       <img src="../logo.png" class="logo" alt=""><h1>Reconstruct IPD for a Single Curve Using Guyot's Algorithm</h1>
-      <small class="dont-index">Source: <a href="https://github.com/albertocarm/bayescores/blob/v1.2.1/R/guyot.R" class="external-link"><code>R/guyot.R</code></a></small>
+      <small class="dont-index">Source: <a href="https://github.com/albertocarm/bayescores/blob/master/R/guyot.R" class="external-link"><code>R/guyot.R</code></a></small>
       <div class="d-none name"><code>recon_one_curve_guyot.Rd</code></div>
     </div>
 
@@ -74,8 +74,8 @@ and 'St' (survival probability) columns.</p></dd>
 
 <dt id="arg-totev">totev<a class="anchor" aria-label="anchor" href="#arg-totev"></a></dt>
 <dd><p>(`integer` or `NULL`)<br> Optional total number of events. If
-provided, the algorithm will adjust the event count in the last interval to
-match this total.</p></dd>
+provided, the number censored after the last number-at-risk time is changed until
+the total is met (steps 7 and 8 of the article). A warning says if it cannot be met.</p></dd>
 
 
 <dt id="arg-eps">eps<a class="anchor" aria-label="anchor" href="#arg-eps"></a></dt>
@@ -106,7 +106,9 @@ reconstructed number at risk matches the published numbers.</p></dd>
     <h2 id="value">Value<a class="anchor" aria-label="anchor" href="#value"></a></h2>
     <p>A list containing: `ipd` (the reconstructed IPD `data.frame`), `drops`
 (details of survival probability drops), `check` (the verification `data.frame`),
-and `compat` (a logical indicating if the check was successful).</p>
+and `compat` (a logical indicating if the check was successful). `compat` is `FALSE`
+if the curve falls faster than the published numbers at risk allow. The curve is
+then kept, and fewer patients than published are at risk at the next time.</p>
     </div>
     <div class="section level2">
     <h2 id="references">References<a class="anchor" aria-label="anchor" href="#references"></a></h2>

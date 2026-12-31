@@ -37,8 +37,9 @@ recon_one_curve_guyot(
 - totev:
 
   (\`integer\` or \`NULL\`)  
-  Optional total number of events. If provided, the algorithm will
-  adjust the event count in the last interval to match this total.
+  Optional total number of events. If provided, the number censored
+  after the last number-at-risk time is changed until the total is met
+  (steps 7 and 8 of the article). A warning says if it cannot be met.
 
 - eps:
 
@@ -72,7 +73,9 @@ recon_one_curve_guyot(
 A list containing: \`ipd\` (the reconstructed IPD \`data.frame\`),
 \`drops\` (details of survival probability drops), \`check\` (the
 verification \`data.frame\`), and \`compat\` (a logical indicating if
-the check was successful).
+the check was successful). \`compat\` is \`FALSE\` if the curve falls
+faster than the published numbers at risk allow. The curve is then kept,
+and fewer patients than published are at risk at the next time.
 
 ## References
 
